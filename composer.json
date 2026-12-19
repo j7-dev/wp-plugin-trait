@@ -1,6 +1,6 @@
 {
 	"name": "j7-dev/wp-plugin-trait",
-	"version": "0.2.20",
+	"version": "0.2.21",
 	"description": "traits for WordPress plugin development",
 	"homepage": "https://github.com/j7-dev",
 	"type": "library",
@@ -24,6 +24,7 @@
 		}
 	],
 	"minimum-stability": "dev",
+	"prefer-stable": true,
 	"config": {
 		"allow-plugins": {
 			"dealerdirect/phpcodesniffer-composer-installer": true,
@@ -42,9 +43,11 @@
 		"phpstan/phpstan": "@stable",
 		"php-stubs/woocommerce-stubs": "@stable",
 		"php-stubs/wordpress-stubs": "@stable",
-		"phpstan/extension-installer": "@stable"
+		"phpstan/extension-installer": "@stable",
+		"phpunit/phpunit": "^9.6"
 	},
 	"scripts": {
-		"lint": "phpcs"
+		"lint": "phpcs",
+		"test": "phpunit"
 	}
 }
