@@ -637,7 +637,9 @@ trait PluginTrait {
             self::register_puc_guards();
         } catch (\Throwable $th) {}
 
-        // 這道防線不依賴 PUC，手動上傳原始碼 zip 也會被擋
+        // 以下防線不依賴 PUC：快取已指向 zipball 的站、手動上傳原始碼 zip 也會被擋
+        \add_filter('upgrader_pre_download', [ __CLASS__, 'guard_upgrader_pre_download' ], 10, 4);
+        \add_filter('upgrader_pre_install', [ __CLASS__, 'remember_active_before_upgrade' ], 9, 2);
         \add_filter('upgrader_source_selection', [ __CLASS__, 'guard_upgrader_source_selection' ], 20, 4);
     }
 
@@ -799,6 +801,93 @@ trait PluginTrait {
 	}
 
 	/**
+	 * 更新自家外掛時，下載網址是 GitHub 原始碼壓縮檔（zipball / tarball / archive）就直接拒絕
+	 * 在下載前擋下，WP 還沒停用外掛，站台完全不受影響
+	 * 主要擋「PUC 快取在舊版 trait 時已經存了 zipball 網址」的站
+	 *
+	 * @param mixed $reply 預設 false
+	 * @param mixed $package 下載網址
+	 * @param mixed $upgrader WP_Upgrader
+	 * @param mixed $hook_extra 額外資訊
+	 * @return mixed false|\WP_Error
+	 */
+	final public static function guard_upgrader_pre_download( $reply, $package = '', $upgrader = null, $hook_extra = [] ) {
+		if (false !== $reply || !\is_string($package) || !self::is_own_update($hook_extra)) {
+			return $reply;
+		}
+		if (!self::is_github_source_archive_url($package)) {
+			return $reply;
+		}
+
+		return new \WP_Error(
+			'j7_plugin_source_archive_rejected',
+			sprintf(
+				/* translators: %s: plugin name */
+				\__('%s 的更新來源是 GitHub 原始碼壓縮檔（不含 vendor/），已拒絕更新。請重新檢查更新，或改用 GitHub Release 附件的 zip。', 'wp-plugin-trait'),
+				self::$app_name
+			)
+		);
+	}
+
+	/**
+	 * 判斷網址是不是 GitHub 自動產生的原始碼壓縮檔
+	 * 例：api.github.com/repos/{o}/{r}/zipball/...、github.com/{o}/{r}/archive/...、codeload.github.com/...
+	 * release asset（github.com/{o}/{r}/releases/download/...、api.github.com/repos/{o}/{r}/releases/assets/{id}）不算
+	 *
+	 * @param string $url 網址
+	 * @return bool
+	 */
+	final public static function is_github_source_archive_url( string $url ): bool {
+		if (\preg_match('#^https?://codeload\.github\.com/#i', $url)) {
+			return true;
+		}
+		if (\preg_match('#^https?://api\.github\.com/repos/[^/]+/[^/]+/(zipball|tarball)(/|$|\?)#i', $url)) {
+			return true;
+		}
+		return (bool) \preg_match('#^https?://github\.com/[^/]+/[^/]+/archive/#i', $url);
+	}
+
+	/**
+	 * 判斷這次升級是不是更新自家外掛
+	 *
+	 * @param mixed $hook_extra 額外資訊
+	 * @return bool
+	 */
+	final public static function is_own_update( $hook_extra ): bool {
+		if (!self::$plugin_entry_path || !\is_array($hook_extra) || !isset($hook_extra['plugin'])) {
+			return false;
+		}
+		return $hook_extra['plugin'] === \plugin_basename(self::$plugin_entry_path);
+	}
+
+	/** @var array{single: bool, network: bool}|null 升級前外掛的啟用狀態，source selection 擋下時用來還原 */
+	private static $active_before_upgrade = null;
+
+	/**
+	 * 記錄更新前的啟用狀態
+	 * WP 的單一外掛更新會在 upgrader_pre_install（priority 10）先靜默停用外掛，之後才跑 upgrader_source_selection，
+	 * 所以 priority 9 先記下來，若後面被防線擋下，就把啟用狀態還原
+	 *
+	 * @param mixed $response 前一個 filter 的結果
+	 * @param mixed $hook_extra 額外資訊
+	 * @return mixed
+	 */
+	final public static function remember_active_before_upgrade( $response, $hook_extra = [] ) {
+		if (\is_wp_error($response) || !self::is_own_update($hook_extra)) {
+			return $response;
+		}
+		if (!\function_exists('is_plugin_active')) {
+			require_once \ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$basename                    = \plugin_basename(self::$plugin_entry_path);
+		self::$active_before_upgrade = [
+			'single'  => \is_plugin_active($basename),
+			'network' => \is_multisite() && \is_plugin_active_for_network($basename),
+		];
+		return $response;
+	}
+
+	/**
 	 * 安裝 / 更新自家外掛時，解壓後沒有 vendor/autoload.php 就中止
 	 * 擋住 GitHub 原始碼 zipball（PUC 退路、手動上傳皆同），避免外掛被換成無法載入的原始碼
 	 *
@@ -817,6 +906,15 @@ trait PluginTrait {
 		}
 		if (\is_readable(\trailingslashit($source) . 'vendor/autoload.php')) {
 			return $source;
+		}
+
+		// 擋下前把被 WP 停用的外掛恢復啟用：舊檔案還沒被刪，外掛本來就在正常執行
+		if (self::is_own_update($hook_extra) && \is_array(self::$active_before_upgrade)) {
+			$basename = \plugin_basename(self::$plugin_entry_path);
+			if (self::$active_before_upgrade['single'] && !\is_plugin_active($basename)) {
+				\activate_plugin($basename, '', self::$active_before_upgrade['network'], true);
+			}
+			self::$active_before_upgrade = null;
 		}
 
 		return new \WP_Error(

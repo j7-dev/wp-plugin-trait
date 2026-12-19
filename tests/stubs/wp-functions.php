@@ -163,6 +163,31 @@ function get_plugin_data( string $file, bool $markup = true, bool $translate = t
 	];
 }
 
+function is_plugin_active( string $plugin ): bool {
+	return in_array($plugin, (array) ( WpStub::$options['active_plugins'] ?? [] ), true);
+}
+
+function is_plugin_active_for_network( string $plugin ): bool {
+	return false;
+}
+
+function is_multisite(): bool {
+	return false;
+}
+
+function deactivate_plugins( $plugins, bool $silent = false ): void {
+	WpStub::$options['active_plugins'] = array_values(array_diff((array) ( WpStub::$options['active_plugins'] ?? [] ), (array) $plugins));
+}
+
+function activate_plugin( string $plugin, string $redirect = '', bool $network_wide = false, bool $silent = false ) {
+	$active = (array) ( WpStub::$options['active_plugins'] ?? [] );
+	if (!in_array($plugin, $active, true)) {
+		$active[] = $plugin;
+	}
+	WpStub::$options['active_plugins'] = $active;
+	return null;
+}
+
 function __( string $text, string $domain = 'default' ): string {
 	return $text;
 }

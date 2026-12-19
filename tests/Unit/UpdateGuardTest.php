@@ -216,6 +216,80 @@ final class UpdateGuardTest extends TestCase {
 		$this->assertSame($error, FakePlugin::guard_upgrader_source_selection($error, '', null, [ 'plugin' => 'fake-plugin/plugin.php' ]));
 	}
 
+	public function test_single_update_keeps_plugin_active_when_rejected(): void {
+		// 模擬 WP Plugin_Upgrader::upgrade()：priority 10 先靜默停用外掛，之後才跑 source selection
+		\WpStub::$options['active_plugins'] = [ 'fake-plugin/plugin.php', 'woocommerce/woocommerce.php' ];
+		add_filter('upgrader_pre_install', [ FakePlugin::class, 'remember_active_before_upgrade' ], 9, 2);
+		add_filter(
+			'upgrader_pre_install',
+			static function ( $response, $hook_extra ) {
+				deactivate_plugins($hook_extra['plugin'], true);
+				return $response;
+			},
+			10,
+			2
+		);
+		$hook_extra = [ 'plugin' => 'fake-plugin/plugin.php' ];
+		apply_filters('upgrader_pre_install', true, $hook_extra);
+		$this->assertFalse(is_plugin_active('fake-plugin/plugin.php'), '前置條件：WP 已停用外掛');
+
+		$source = $this->make_package('Power Fake | 測試用外掛', false);
+		$result = FakePlugin::guard_upgrader_source_selection($source, dirname($source), null, $hook_extra);
+
+		$this->assertInstanceOf(\WP_Error::class, $result);
+		$this->assertTrue(is_plugin_active('fake-plugin/plugin.php'), '擋下後要恢復啟用');
+	}
+
+	public function test_inactive_plugin_stays_inactive_when_rejected(): void {
+		\WpStub::$options['active_plugins'] = [];
+		$hook_extra                         = [ 'plugin' => 'fake-plugin/plugin.php' ];
+		FakePlugin::remember_active_before_upgrade(true, $hook_extra);
+		$source = $this->make_package('Power Fake | 測試用外掛', false);
+		FakePlugin::guard_upgrader_source_selection($source, dirname($source), null, $hook_extra);
+		$this->assertFalse(is_plugin_active('fake-plugin/plugin.php'));
+	}
+
+	// ---------- upgrader_pre_download 防線 ----------
+
+	/**
+	 * @dataProvider source_archive_urls
+	 */
+	public function test_pre_download_rejects_github_source_archive( string $url ): void {
+		$result = FakePlugin::guard_upgrader_pre_download(false, $url, null, [ 'plugin' => 'fake-plugin/plugin.php' ]);
+		$this->assertInstanceOf(\WP_Error::class, $result);
+		$this->assertSame('j7_plugin_source_archive_rejected', $result->get_error_code());
+	}
+
+	/**
+	 * @return array<string, array{0: string}>
+	 */
+	public function source_archive_urls(): array {
+		return [
+			'tag zipball'    => [ 'https://api.github.com/repos/zenbuapps/wp-power-fake/zipball/refs/tags/v1.0.1' ],
+			'release zipball' => [ 'https://api.github.com/repos/zenbuapps/wp-power-fake/zipball/v1.0.1' ],
+			'branch zipball' => [ 'https://api.github.com/repos/zenbuapps/wp-power-fake/zipball/master' ],
+			'tarball'        => [ 'https://api.github.com/repos/zenbuapps/wp-power-fake/tarball/v1.0.1' ],
+			'archive'        => [ 'https://github.com/zenbuapps/wp-power-fake/archive/refs/tags/v1.0.1.zip' ],
+			'codeload'       => [ 'https://codeload.github.com/zenbuapps/wp-power-fake/legacy.zip/refs/tags/v1.0.1' ],
+		];
+	}
+
+	public function test_pre_download_allows_release_asset(): void {
+		$extra = [ 'plugin' => 'fake-plugin/plugin.php' ];
+		$this->assertFalse(FakePlugin::guard_upgrader_pre_download(false, 'https://github.com/zenbuapps/wp-power-fake/releases/download/v1.0.1/power-fake.zip', null, $extra));
+		$this->assertFalse(FakePlugin::guard_upgrader_pre_download(false, 'https://api.github.com/repos/zenbuapps/wp-power-fake/releases/assets/123', null, $extra));
+	}
+
+	public function test_pre_download_ignores_other_plugins_and_installs(): void {
+		$zipball = 'https://api.github.com/repos/someone/else/zipball/v1';
+		$this->assertFalse(FakePlugin::guard_upgrader_pre_download(false, $zipball, null, [ 'plugin' => 'else/else.php' ]));
+		$this->assertFalse(FakePlugin::guard_upgrader_pre_download(false, $zipball, null, [ 'type' => 'plugin', 'action' => 'install' ]));
+	}
+
+	public function test_pre_download_keeps_previous_reply(): void {
+		$this->assertSame('/tmp/already.zip', FakePlugin::guard_upgrader_pre_download('/tmp/already.zip', 'https://api.github.com/repos/a/b/zipball/v1', null, [ 'plugin' => 'fake-plugin/plugin.php' ]));
+	}
+
 	// ---------- helpers ----------
 
 	/**
