@@ -608,6 +608,13 @@ trait PluginTrait {
      * Plugin update checker
      * When you push a new release to GitHub, user will receive updates in wp-admin/plugins.php page
      *
+     * 只接受 GitHub Release 上傳的打包 zip（含 vendor/），永遠不會退回原始碼 zipball：
+     * 1. enableReleaseAssets 改成 REQUIRE_RELEASE_ASSETS，release 沒有符合的 asset 就視為沒有更新
+     * 2. 偵測策略只保留 latest_release，拿掉 latest_tag / branch 的退路
+     *    （GitHub API 被限流時 /releases/latest 失敗，PUC 原本會改抓 tag 的原始碼 zipball）
+     * 3. 檢查失敗時做指數退避，降低匿名 GitHub API 的呼叫頻率
+     * 4. upgrader_source_selection 防線：自家外掛解壓後沒有 vendor/autoload.php 就中止安裝
+     *
      * @return void
      */
     public function plugin_update_checker(): void
@@ -616,7 +623,8 @@ trait PluginTrait {
             $update_checker = PucFactory::buildUpdateChecker(
                 self::$github_repo,
                 self::$plugin_entry_path,
-                self::$kebab
+                self::$kebab,
+                self::get_puc_check_period()
             );
 
             /** @var \Puc_v4p4_Vcs_PluginUpdateChecker $update_checker */
@@ -625,9 +633,329 @@ trait PluginTrait {
             if (self::$puc_pat) {
                 $update_checker->setAuthentication(self::$puc_pat);
             }
-            $update_checker->getVcsApi()->enableReleaseAssets();
+            self::configure_puc_vcs_api($update_checker->getVcsApi());
+            self::register_puc_guards();
         } catch (\Throwable $th) {}
+
+        // 以下防線不依賴 PUC：快取已指向 zipball 的站、手動上傳原始碼 zip 也會被擋
+        \add_filter('upgrader_pre_download', [ __CLASS__, 'guard_upgrader_pre_download' ], 10, 4);
+        \add_filter('upgrader_pre_install', [ __CLASS__, 'remember_active_before_upgrade' ], 9, 2);
+        \add_filter('upgrader_source_selection', [ __CLASS__, 'guard_upgrader_source_selection' ], 20, 4);
     }
+
+	/**
+	 * 設定 PUC 的 VCS API：只接受符合檔名的 release asset
+	 * release 找到了但沒有符合的 asset 時視為沒有更新，不會改用 release 的原始碼 zipball
+	 *
+	 * @param object $vcs_api PUC 的 Vcs\Api（GitHubApi）
+	 * @return void
+	 */
+	final public static function configure_puc_vcs_api( object $vcs_api ): void {
+		if (!\method_exists($vcs_api, 'enableReleaseAssets')) {
+			return;
+		}
+		// 2 = Api::REQUIRE_RELEASE_ASSETS（各 PUC v5 子版本數值相同，用字面值避免綁定特定子版本的類別）
+		$vcs_api->enableReleaseAssets(self::get_release_asset_regex(), 2);
+	}
+
+	/**
+	 * 註冊 PUC 相關的 hooks：限定偵測策略、檢查頻率、失敗退避
+	 *
+	 * @return void
+	 */
+	final public static function register_puc_guards(): void {
+		\add_filter('puc_vcs_update_detection_strategies-' . self::$kebab, [ __CLASS__, 'filter_update_detection_strategies' ], PHP_INT_MAX);
+		\add_filter('puc_check_now-' . self::$kebab, [ __CLASS__, 'filter_puc_check_now' ], 10, 3);
+		\add_action('puc_api_error', [ __CLASS__, 'record_puc_api_error' ], 10, 4);
+		\add_filter('puc_request_info_result-' . self::$kebab, [ __CLASS__, 'record_puc_check_success' ], PHP_INT_MAX, 1);
+	}
+
+	/**
+	 * 取得 PUC 的定期檢查間隔（小時）
+	 * 原本 PUC 預設 12 小時，拉長到 24 小時以降低匿名 GitHub API 的呼叫量
+	 *
+	 * @return int
+	 */
+	final public static function get_puc_check_period(): int {
+		$period = \apply_filters(self::$snake . '_puc_check_period', 24);
+		return \is_numeric($period) ? max(1, (int) $period) : 24;
+	}
+
+	/**
+	 * 取得 release asset 的檔名 regex
+	 * 預設只接受 `{kebab}.zip`，例如 power-course.zip，
+	 * 不會誤選 `power-checkout-1.6.6.zip` 這類帶版本號的附件
+	 *
+	 * @return string
+	 */
+	final public static function get_release_asset_regex(): string {
+		$default = '/^' . preg_quote(self::$kebab, '/') . '\.zip$/i';
+		$regex   = \apply_filters(self::$snake . '_release_asset_regex', $default);
+		return \is_string($regex) && '' !== $regex ? $regex : $default;
+	}
+
+	/**
+	 * 只保留 latest_release 偵測策略
+	 * 拿掉 latest_tag / branch：這兩條路都只能拿到 GitHub 自動產生的原始碼 zipball（沒有 vendor/）
+	 *
+	 * @param mixed $strategies PUC 的偵測策略 [ strategy_name => callable ]
+	 * @return array<string, callable>
+	 */
+	final public static function filter_update_detection_strategies( $strategies ): array {
+		if (!\is_array($strategies) || !isset($strategies['latest_release']) || !\is_callable($strategies['latest_release'])) {
+			return [];
+		}
+		return [
+			'latest_release' => $strategies['latest_release'],
+		];
+	}
+
+	/**
+	 * 取得目前的退避狀態
+	 *
+	 * @return array{failures: int, until: int}
+	 */
+	final public static function get_puc_backoff(): array {
+		$state = \get_site_option(self::$snake . '_puc_backoff', []);
+		if (!\is_array($state)) {
+			$state = [];
+		}
+		return [
+			'failures' => isset($state['failures']) && \is_numeric($state['failures']) ? (int) $state['failures'] : 0,
+			'until'    => isset($state['until']) && \is_numeric($state['until']) ? (int) $state['until'] : 0,
+		];
+	}
+
+	/**
+	 * 決定這次是否要檢查更新
+	 * 1. 還在退避期間 → 不檢查
+	 * 2. 外掛列表頁 / update.php 原本每小時就會打一次 GitHub API，改成至少間隔 6 小時
+	 *
+	 * @param mixed $should_check PUC 原本的判斷
+	 * @param mixed $last_check 上次檢查的 timestamp
+	 * @param mixed $check_period 設定的檢查間隔（小時）
+	 * @return bool
+	 */
+	final public static function filter_puc_check_now( $should_check, $last_check = 0, $check_period = 0 ): bool {
+		if (!$should_check) {
+			return false;
+		}
+
+		$backoff = self::get_puc_backoff();
+		if ($backoff['until'] > time()) {
+			return false;
+		}
+
+		$min_interval = 6 * \HOUR_IN_SECONDS;
+		$last_check   = \is_numeric($last_check) ? (int) $last_check : 0;
+		$is_admin_page_check = \doing_action('load-plugins.php') || \doing_action('load-update.php');
+		if ($is_admin_page_check && ( time() - $last_check ) < $min_interval) {
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * PUC 找不到可用的更新來源（API 失敗、被限流、release 沒有符合的 asset）時記錄失敗並退避
+	 * 失敗只會讓 PUC 把狀態設成「沒有更新」，不會退回任何其他下載來源
+	 * 退避時間：1h、2h、4h…最多 24h
+	 *
+	 * @param mixed $error PUC 傳入的 WP_Error
+	 * @param mixed $response HTTP response
+	 * @param mixed $url 請求的 URL
+	 * @param mixed $slug PUC slug
+	 * @return void
+	 */
+	final public static function record_puc_api_error( $error, $response = null, $url = null, $slug = null ): void {
+		if ($slug !== self::$kebab || !\is_wp_error($error)) {
+			return;
+		}
+		if (!\in_array($error->get_error_code(), [ 'puc-no-update-source', 'puc-no-plugin-version' ], true)) {
+			return;
+		}
+
+		$backoff  = self::get_puc_backoff();
+		$failures = $backoff['failures'] + 1;
+		$delay    = (int) min(\DAY_IN_SECONDS, \HOUR_IN_SECONDS * ( 2 ** min($failures - 1, 5) ));
+		\update_site_option(
+			self::$snake . '_puc_backoff',
+			[
+				'failures' => $failures,
+				'until'    => time() + $delay,
+			]
+		);
+	}
+
+	/**
+	 * PUC 成功取得更新資訊時清除退避狀態
+	 *
+	 * @param mixed $info PUC PluginInfo
+	 * @return mixed
+	 */
+	final public static function record_puc_check_success( $info ) {
+		if (null !== $info && self::get_puc_backoff()['failures'] > 0) {
+			\delete_site_option(self::$snake . '_puc_backoff');
+		}
+		return $info;
+	}
+
+	/**
+	 * 更新自家外掛時，下載網址是 GitHub 原始碼壓縮檔（zipball / tarball / archive）就直接拒絕
+	 * 在下載前擋下，WP 還沒停用外掛，站台完全不受影響
+	 * 主要擋「PUC 快取在舊版 trait 時已經存了 zipball 網址」的站
+	 *
+	 * @param mixed $reply 預設 false
+	 * @param mixed $package 下載網址
+	 * @param mixed $upgrader WP_Upgrader
+	 * @param mixed $hook_extra 額外資訊
+	 * @return mixed false|\WP_Error
+	 */
+	final public static function guard_upgrader_pre_download( $reply, $package = '', $upgrader = null, $hook_extra = [] ) {
+		if (false !== $reply || !\is_string($package) || !self::is_own_update($hook_extra)) {
+			return $reply;
+		}
+		if (!self::is_github_source_archive_url($package)) {
+			return $reply;
+		}
+
+		return new \WP_Error(
+			'j7_plugin_source_archive_rejected',
+			sprintf(
+				/* translators: %s: plugin name */
+				\__('%s 的更新來源是 GitHub 原始碼壓縮檔（不含 vendor/），已拒絕更新。請重新檢查更新，或改用 GitHub Release 附件的 zip。', 'wp-plugin-trait'),
+				self::$app_name
+			)
+		);
+	}
+
+	/**
+	 * 判斷網址是不是 GitHub 自動產生的原始碼壓縮檔
+	 * 例：api.github.com/repos/{o}/{r}/zipball/...、github.com/{o}/{r}/archive/...、codeload.github.com/...
+	 * release asset（github.com/{o}/{r}/releases/download/...、api.github.com/repos/{o}/{r}/releases/assets/{id}）不算
+	 *
+	 * @param string $url 網址
+	 * @return bool
+	 */
+	final public static function is_github_source_archive_url( string $url ): bool {
+		if (\preg_match('#^https?://codeload\.github\.com/#i', $url)) {
+			return true;
+		}
+		if (\preg_match('#^https?://api\.github\.com/repos/[^/]+/[^/]+/(zipball|tarball)(/|$|\?)#i', $url)) {
+			return true;
+		}
+		return (bool) \preg_match('#^https?://github\.com/[^/]+/[^/]+/archive/#i', $url);
+	}
+
+	/**
+	 * 判斷這次升級是不是更新自家外掛
+	 *
+	 * @param mixed $hook_extra 額外資訊
+	 * @return bool
+	 */
+	final public static function is_own_update( $hook_extra ): bool {
+		if (!self::$plugin_entry_path || !\is_array($hook_extra) || !isset($hook_extra['plugin'])) {
+			return false;
+		}
+		return $hook_extra['plugin'] === \plugin_basename(self::$plugin_entry_path);
+	}
+
+	/** @var array{single: bool, network: bool}|null 升級前外掛的啟用狀態，source selection 擋下時用來還原 */
+	private static $active_before_upgrade = null;
+
+	/**
+	 * 記錄更新前的啟用狀態
+	 * WP 的單一外掛更新會在 upgrader_pre_install（priority 10）先靜默停用外掛，之後才跑 upgrader_source_selection，
+	 * 所以 priority 9 先記下來，若後面被防線擋下，就把啟用狀態還原
+	 *
+	 * @param mixed $response 前一個 filter 的結果
+	 * @param mixed $hook_extra 額外資訊
+	 * @return mixed
+	 */
+	final public static function remember_active_before_upgrade( $response, $hook_extra = [] ) {
+		if (\is_wp_error($response) || !self::is_own_update($hook_extra)) {
+			return $response;
+		}
+		if (!\function_exists('is_plugin_active')) {
+			require_once \ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$basename                    = \plugin_basename(self::$plugin_entry_path);
+		self::$active_before_upgrade = [
+			'single'  => \is_plugin_active($basename),
+			'network' => \is_multisite() && \is_plugin_active_for_network($basename),
+		];
+		return $response;
+	}
+
+	/**
+	 * 安裝 / 更新自家外掛時，解壓後沒有 vendor/autoload.php 就中止
+	 * 擋住 GitHub 原始碼 zipball（PUC 退路、手動上傳皆同），避免外掛被換成無法載入的原始碼
+	 *
+	 * @param mixed $source 解壓後的來源目錄
+	 * @param mixed $remote_source 解壓的上層目錄
+	 * @param mixed $upgrader WP_Upgrader
+	 * @param mixed $hook_extra 額外資訊
+	 * @return mixed string|\WP_Error
+	 */
+	final public static function guard_upgrader_source_selection( $source, $remote_source = '', $upgrader = null, $hook_extra = [] ) {
+		if (!\is_string($source) || '' === $source || \is_wp_error($source)) {
+			return $source;
+		}
+		if (!self::is_own_package($source, $hook_extra)) {
+			return $source;
+		}
+		if (\is_readable(\trailingslashit($source) . 'vendor/autoload.php')) {
+			return $source;
+		}
+
+		// 擋下前把被 WP 停用的外掛恢復啟用：舊檔案還沒被刪，外掛本來就在正常執行
+		if (self::is_own_update($hook_extra) && \is_array(self::$active_before_upgrade)) {
+			$basename = \plugin_basename(self::$plugin_entry_path);
+			if (self::$active_before_upgrade['single'] && !\is_plugin_active($basename)) {
+				\activate_plugin($basename, '', self::$active_before_upgrade['network'], true);
+			}
+			self::$active_before_upgrade = null;
+		}
+
+		return new \WP_Error(
+			'j7_plugin_package_missing_vendor',
+			sprintf(
+				/* translators: %s: plugin name */
+				\__('%s 的安裝包缺少 vendor/autoload.php，這不是正式 release 打包的 zip（可能是 GitHub 原始碼 zipball），已中止安裝以免外掛失效。請改用 GitHub Release 附件的 zip。', 'wp-plugin-trait'),
+				self::$app_name
+			)
+		);
+	}
+
+	/**
+	 * 判斷解壓後的來源是不是這個外掛
+	 * 更新時比對 hook_extra['plugin']；上傳安裝時比對主檔的 Plugin Name header
+	 *
+	 * @param string $source 解壓後的來源目錄
+	 * @param mixed  $hook_extra 額外資訊
+	 * @return bool
+	 */
+	final public static function is_own_package( string $source, $hook_extra = [] ): bool {
+		if (!self::$plugin_entry_path) {
+			return false;
+		}
+		$basename = \plugin_basename(self::$plugin_entry_path);
+		if (\is_array($hook_extra) && isset($hook_extra['plugin'])) {
+			return $hook_extra['plugin'] === $basename;
+		}
+
+		$entry = \trailingslashit($source) . basename(self::$plugin_entry_path);
+		if (!\is_readable($entry)) {
+			return false;
+		}
+		if (!\function_exists('get_plugin_data')) {
+			require_once \ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$own_data     = \get_plugin_data(self::$plugin_entry_path, false, false);
+		$package_data = \get_plugin_data($entry, false, false);
+
+		return '' !== ( $own_data['Name'] ?? '' ) && ( $own_data['Name'] ?? '' ) === ( $package_data['Name'] ?? '' );
+	}
 
 	/**
 	 * Add module handle

@@ -25,7 +25,12 @@ vendor/bin/phpcbf           # 自動修復可修的 phpcs 問題
 vendor/bin/phpstan analyse
 ```
 
-> 專案**沒有單元測試框架**（composer.json 裡沒有 phpunit，phpcs.xml 也把 `tests/*` 排除）。需要跑測試請先確認使用情境，不要假設測試已經設好。
+```bash
+# 單元測試（PHPUnit 9.6，不需要 WordPress）
+composer test              # 等同 vendor/bin/phpunit
+```
+
+> tests/stubs/wp-functions.php 是最小 WP 函式替身；tests/ 用真正的 PUC GitHubApi 搭配模擬的 wp_remote_get 驗證更新偵測流程。phpcs.xml 把 `tests/*` 排除。
 
 ## Lint 規則重點
 
@@ -70,6 +75,10 @@ final class Bootstrap {
 4. **License Check（LC）整合**：可選整合 `\J7\Powerhouse\LC`。若 class 存在且 `need_lc` 為 true，會把子選單掛到 `powerhouse` 母選單底下，未授權時導向 Powerhouse LC 頁面。
 5. **Allowed domains 白名單**：`get_allowed_domains()` 會打 `https://cloud.luke.cafe/wp-json/power-partner-server/allow_domains` 取得免 LC 的網域清單，cache 14 天；失敗時 fallback 到 hard-coded 清單並**照樣 cache**（避免重複打爆 API，見最近 commit `a9aa865`）。
 6. **Plugin Update Checker**：讀 plugin 目錄下的 `.puc_pat` 檔案（base64 encoded GitHub PAT），交給 `YahnisElsts\PluginUpdateChecker` 對 GitHub Release 做自動更新，branch 固定為 `master`。
+   - **只接受 release asset**（0.2.21 起）：`enableReleaseAssets('/^{kebab}\.zip$/i', REQUIRE_RELEASE_ASSETS)`，偵測策略經 `puc_vcs_update_detection_strategies-{kebab}` 只留 `latest_release`。GitHub API 被限流時 `/releases/latest` 失敗，PUC 原本會退回 tag / branch 的**原始碼 zipball**（沒有 vendor/），裝上去外掛就無法載入——不要把 tag / branch 策略加回來。
+   - 檢查間隔 24 小時（`{snake}_puc_check_period` filter）、外掛列表頁至少間隔 6 小時；`puc-no-update-source` 失敗時指數退避 1h→24h（site option `{snake}_puc_backoff`），成功即清除。失敗只等於「沒有更新」。
+   - `upgrader_source_selection` 防線：自家外掛（更新比對 `hook_extra['plugin']`、上傳比對 Plugin Name header）解壓後沒有 `vendor/autoload.php` 就回傳 `WP_Error`。
+   - **注意**：同一站多個外掛共用 `J7\WpUtils\Traits\PluginTrait`，實際生效的是第一個載入的外掛 vendor 裡那份（active_plugins 字母序，通常是 power-checkout）。修 trait 後要讓所有外掛都升級才算全面生效。
 7. **i18n**：`load_textdomain()` 用 **kebab-case**（不是 snake！）作為 textdomain，路徑為 plugin 根目錄下的 `languages/`。見 [src/traits/PluginTrait.php:642-655](src/traits/PluginTrait.php#L642-L655) 與 commit `db355ff` — 這是為了跟 plugin 主檔 `Text Domain:` header 對齊，**不要改回 snake，會讓所有 `__()` 呼叫靜默失效**。
 8. **Template loader**：`load_template()` / `safe_load_template()` 從 `$dir . $template_path . '/templates/components/{name}.php'` 或 `.../pages/{name}.php` 載入檔案。判定 page 的條件是檔名以 `$template_page_names` 中任一項開頭（預設 `['404']`）。
 9. **Module script loader**：`add_module_handle()` 可註冊要加上 `type="module"` 的 script handle，透過 `script_loader_tag` filter 改寫輸出。
