@@ -682,6 +682,8 @@ trait PluginTrait {
 
         // 以下防線不依賴 PUC：快取已指向 zipball 的站、手動上傳原始碼 zip 也會被擋
         \add_filter('upgrader_pre_download', [ __CLASS__, 'guard_upgrader_pre_download' ], 10, 4);
+        // repo 轉移過 owner 的私有外掛：讓 release asset 下載也帶上認證
+        \add_filter('upgrader_pre_download', [ __CLASS__, 'authorize_transferred_asset_download' ], 11, 4);
         \add_filter('upgrader_pre_install', [ __CLASS__, 'remember_active_before_upgrade' ], 9, 2);
         \add_filter('upgrader_source_selection', [ __CLASS__, 'guard_upgrader_source_selection' ], 20, 4);
     }
@@ -870,6 +872,86 @@ trait PluginTrait {
 				self::$app_name
 			)
 		);
+	}
+
+	/**
+	 * 私有 repo 轉移過 owner 時，讓 release asset 下載帶上認證
+	 *
+	 * 舊版外掛的 github_repo 還是舊 owner（例如 j7-dev/wp-power-webinar），
+	 * GitHub API 會轉址並回傳新 owner 的 asset 網址（zenbuapps/wp-power-webinar），
+	 * 但 PUC 只會對「網址開頭是自己 github_repo」的下載加上認證，
+	 * 所以偵測得到更新、下載卻永遠 404。
+	 * 這裡只針對「這次自家外掛更新、repo 名稱相同、owner 不同」的那一個 asset 網址補上 header。
+	 *
+	 * @param bool|\WP_Error $reply      前一個 filter 的結果
+	 * @param string         $package    下載網址
+	 * @param mixed          $upgrader   WP_Upgrader
+	 * @param array          $hook_extra 額外資訊
+	 * @return bool|\WP_Error
+	 */
+	final public static function authorize_transferred_asset_download( $reply, $package = '', $upgrader = null, $hook_extra = [] ) {
+		if (false !== $reply || !\is_string($package) || !\is_string(self::$puc_pat) || '' === self::$puc_pat) {
+			return $reply;
+		}
+		if (!self::is_own_update($hook_extra) || !self::is_transferred_asset_url($package)) {
+			return $reply;
+		}
+
+		$token = self::$puc_pat;
+		\add_filter(
+			'http_request_args',
+			static function ( $args, $url = '' ) use ( $package, $token ) {
+				if ($url !== $package || !\is_array($args)) {
+					return $args;
+				}
+				$headers                  = isset($args['headers']) && \is_array($args['headers']) ? $args['headers'] : [];
+				$headers['Accept']        = 'application/octet-stream';
+				$headers['Authorization'] = 'token ' . $token;
+				$args['headers']          = $headers;
+				return $args;
+			},
+			20,
+			2
+		);
+		// asset 會轉址到 GitHub 的檔案主機，轉址時不能把 token 帶過去
+		\add_action('requests-requests.before_redirect', [ __CLASS__, 'strip_auth_header_on_redirect' ], 10, 2);
+
+		return $reply;
+	}
+
+	/**
+	 * 是不是「同名 repo、不同 owner」的 release asset API 網址
+	 *
+	 * @param string $url 網址
+	 * @return bool
+	 */
+	final public static function is_transferred_asset_url( string $url ): bool {
+		if (!\preg_match('#^https://api\.github\.com/repos/([^/]+)/([^/]+)/releases/assets/\d+/?$#i', $url, $asset)) {
+			return false;
+		}
+		if (!\preg_match('#github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$#i', (string) self::$github_repo, $repo)) {
+			return false;
+		}
+		$same_name  = 0 === \strcasecmp($asset[2], $repo[2]);
+		$same_owner = 0 === \strcasecmp($asset[1], $repo[1]);
+		return $same_name && !$same_owner;
+	}
+
+	/**
+	 * 轉址到 api.github.com 以外的主機時移除 Authorization
+	 *
+	 * @param string $location 轉址目標
+	 * @param array  $headers  request headers
+	 * @return void
+	 */
+	final public static function strip_auth_header_on_redirect( &$location, &$headers ): void {
+		$host = \wp_parse_url((string) $location, PHP_URL_HOST);
+		if ('api.github.com' === $host) {
+			return;
+		}
+		if (\is_array($headers)) {
+			unset($headers['Authorization'], $headers['authorization']);
+		}
 	}
 
 	/**
