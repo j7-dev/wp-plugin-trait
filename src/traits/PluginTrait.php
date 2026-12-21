@@ -596,12 +596,55 @@ trait PluginTrait {
     public static function set_puc_pat(): void
     {
         $puc_pat_file = self::$dir . '/.puc_pat';
-        // Check if .env file exists
         if (\file_exists($puc_pat_file)) {
-            // Read contents of .env file and base64 decode it
-            $env_contents = \trim(\file_get_contents($puc_pat_file));
-            self::$puc_pat = \base64_decode( $env_contents );
+            $contents      = \file_get_contents($puc_pat_file);
+            self::$puc_pat = self::parse_puc_pat(\is_string($contents) ? $contents : '');
         }
+    }
+
+    /**
+     * 解析 .puc_pat 內容，同時支援 base64 編碼與原始 token 兩種格式
+     *
+     * 0.2.10 以前直接讀原始 token，0.2.11 起改成 base64 解碼；
+     * 但有些外掛（例如 power-partner-server）打包時仍放原始 token，
+     * 而 Powerhouse 的 loader 會讓所有外掛共用最新版 trait，
+     * 原始 token 被 base64 解碼後變成亂碼，私有 repo 就永遠收不到更新。
+     *
+     * @param string $contents .puc_pat 檔案內容
+     * @return string token，無法辨識時回傳空字串
+     */
+    final public static function parse_puc_pat( string $contents ): string {
+        $contents = \trim($contents);
+        if ('' === $contents) {
+            return '';
+        }
+
+        // 原始 token：GitHub 新格式（ghp_ / github_pat_ 等）或舊式 40 碼 hex
+        if (self::looks_like_github_token($contents)) {
+            return $contents;
+        }
+
+        $decoded = \base64_decode($contents, true);
+        if (false === $decoded) {
+            return '';
+        }
+        $decoded = \trim($decoded);
+
+        // 解碼結果必須是可放進 HTTP header 的可見 ASCII，否則視為無效
+        if ('' === $decoded || !\preg_match('/^[\x21-\x7E]+$/', $decoded)) {
+            return '';
+        }
+        return $decoded;
+    }
+
+    /**
+     * 是否為原始的 GitHub token
+     *
+     * @param string $value 字串
+     * @return bool
+     */
+    final public static function looks_like_github_token( string $value ): bool {
+        return (bool) \preg_match('/^(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|[0-9a-f]{40})$/', $value);
     }
 
     /**
